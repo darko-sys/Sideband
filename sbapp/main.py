@@ -606,6 +606,8 @@ class SidebandApp(MDApp):
         self.bt_adapter = None
         self.discovered_bt_devices = {}
         self.bt_bonded_devices = []
+        self._rnode_ble_pair_scanner = None
+        self._rnode_ble_scan_active = False
 
     #################################################
     # Application Startup                           #
@@ -1313,14 +1315,96 @@ class SidebandApp(MDApp):
                 self.discovered_bt_devices = {}
                 if self.hardware_view: threading.Thread(target=self.hardware_view.hardware_rnode_scan_job, daemon=True).start()
 
-                BluetoothDevice  = autoclass('android.bluetooth.BluetoothDevice')
-                self.bt_found_action = BluetoothDevice.ACTION_FOUND
-                self.broadcast_receiver = BroadcastReceiver(self.on_broadcast, actions=[self.bt_found_action])
-                self.broadcast_receiver.start()
-
                 self.bt_adapter = BluetoothAdapter.getDefaultAdapter()
                 self.bluetooth_update_bonded_devices()
-                self.bt_adapter.startDiscovery()
+
+                # MeshPocket / nRF52 RNodes are BLE-only (Nordic UART). Classic
+                # startDiscovery() often finds nothing on Android 12–16 / Xiaomi,
+                # and createBond() on a non-LE discovery can crash the app.
+                use_ble = bool(self.sideband.config.get("hw_rnode_ble"))
+                if use_ble:
+                    RNS.log("RNode pairing scan: BLE LE (Device requires BLE)", RNS.LOG_DEBUG)
+                    self._start_ble_rnode_pair_scan()
+                else:
+                    RNS.log("RNode pairing scan: classic Bluetooth discovery", RNS.LOG_DEBUG)
+                    BluetoothDevice  = autoclass('android.bluetooth.BluetoothDevice')
+                    self.bt_found_action = BluetoothDevice.ACTION_FOUND
+                    self.broadcast_receiver = BroadcastReceiver(self.on_broadcast, actions=[self.bt_found_action])
+                    self.broadcast_receiver.start()
+                    self.bt_adapter.startDiscovery()
+
+    def _start_ble_rnode_pair_scan(self):
+        """LE scan for RNode NUS advertisers (BLE-only boards)."""
+        try:
+            from able import BluetoothDispatcher
+            from able.filters import ServiceUUIDFilter
+        except Exception as e:
+            RNS.log(f"able BLE scanner unavailable ({e}); falling back to classic discovery", RNS.LOG_ERROR)
+            BluetoothDevice  = autoclass('android.bluetooth.BluetoothDevice')
+            self.bt_found_action = BluetoothDevice.ACTION_FOUND
+            self.broadcast_receiver = BroadcastReceiver(self.on_broadcast, actions=[self.bt_found_action])
+            self.broadcast_receiver.start()
+            self.bt_adapter.startDiscovery()
+            return
+
+        app = self
+        NUS_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+
+        class RNodeBlePairScanner(BluetoothDispatcher):
+            def on_device(self, device, rssi, advertisement):
+                try:
+                    name = None
+                    try:
+                        name = device.getName()
+                    except Exception:
+                        name = None
+                    if not name and advertisement is not None:
+                        try:
+                            for ad in advertisement:
+                                if ad.ad_type == 0x09:  # Complete Local Name
+                                    name = bytes(ad.data).decode("utf-8", "replace")
+                                    break
+                                if ad.ad_type == 0x08:  # Shortened Local Name
+                                    name = bytes(ad.data).decode("utf-8", "replace")
+                        except Exception:
+                            pass
+                    if not name:
+                        return
+                    name = str(name)
+                    if not name.startswith("RNode "):
+                        return
+                    addr = str(device.getAddress())
+                    discovered = {
+                        "name": name,
+                        "address": addr,
+                        "rssi": int(rssi) if rssi is not None else -9999,
+                        "discovered": time.time(),
+                    }
+                    app.discovered_bt_devices[addr] = discovered
+                    RNS.log(f"Discovered RNode (BLE): {discovered}", RNS.LOG_DEBUG)
+                except Exception as e:
+                    RNS.log(f"Error mapping BLE RNode: {e}", RNS.LOG_ERROR)
+
+            def on_scan_started(self, success):
+                RNS.log(f"BLE RNode pair scan started success={success}", RNS.LOG_DEBUG)
+                if not success:
+                    def job(dt): toast("BLE scan failed to start")
+                    Clock.schedule_once(job, 0.1)
+
+        try:
+            if self._rnode_ble_pair_scanner is None:
+                self._rnode_ble_pair_scanner = RNodeBlePairScanner()
+            self._rnode_ble_scan_active = True
+            # Prefer NUS UUID filter; RNodes advertise Nordic UART service.
+            self._rnode_ble_pair_scanner.start_scan(
+                filters=[ServiceUUIDFilter(NUS_UUID)]
+            )
+        except Exception as e:
+            RNS.log(f"BLE pair scan error: {e}", RNS.LOG_ERROR)
+            RNS.trace_exception(e)
+            self._rnode_ble_scan_active = False
+            def job(dt): toast(f"BLE scan error: {e}")
+            Clock.schedule_once(job, 0.1)
 
     def stop_bluetooth_scan(self):
         RNS.log("Stopping bluetooth scan", RNS.LOG_DEBUG)
@@ -1328,8 +1412,17 @@ class SidebandApp(MDApp):
         if not self.sideband.getpersistent("permissions.bluetooth"):
             self.request_bluetooth_permissions()
         else:
-            self.bt_adapter = BluetoothAdapter.getDefaultAdapter()
-            self.bt_adapter.cancelDiscovery()
+            try:
+                if self._rnode_ble_scan_active and self._rnode_ble_pair_scanner is not None:
+                    self._rnode_ble_pair_scanner.stop_scan()
+                    self._rnode_ble_scan_active = False
+            except Exception as e:
+                RNS.log(f"Error stopping BLE pair scan: {e}", RNS.LOG_DEBUG)
+            try:
+                self.bt_adapter = BluetoothAdapter.getDefaultAdapter()
+                self.bt_adapter.cancelDiscovery()
+            except Exception as e:
+                RNS.log(f"Error cancelling classic discovery: {e}", RNS.LOG_DEBUG)
 
     def on_broadcast(self, context, intent):
         try:

@@ -218,12 +218,23 @@ class Hardware():
             return "already_paired"
 
         else:
-            BluetoothSocket = autoclass('android.bluetooth.BluetoothSocket')
-            if self.app.bt_adapter == None: self.app.bt_adapter = BluetoothAdapter.getDefaultAdapter()
-            addr_bytes = bytes.fromhex(pair_addr.replace(":", ""))
-            remote_device = self.app.bt_adapter.getRemoteDevice(addr_bytes)
-            RNS.log(f"Remote device: {remote_device}", RNS.LOG_DEBUG)
-            remote_device.createBond()
+            try:
+                if self.app.bt_adapter == None: self.app.bt_adapter = BluetoothAdapter.getDefaultAdapter()
+                # Prefer the live LE device object from the scan table when present.
+                remote_device = self.app.bt_adapter.getRemoteDevice(pair_addr)
+                RNS.log(f"Remote device: {remote_device} type={remote_device.getType()}", RNS.LOG_DEBUG)
+                # createBond() on BLE-only remotes from classic discovery has crashed
+                # on some Xiaomi/Android 15 stacks; catch and surface instead of dying.
+                bonded = remote_device.createBond()
+                RNS.log(f"createBond() returned {bonded} for {pair_addr}", RNS.LOG_DEBUG)
+                if not bonded:
+                    def job(dt): toast("Pairing could not start — retry near the RNode")
+                    Clock.schedule_once(job, 0.1)
+            except Exception as e:
+                RNS.log(f"createBond failed for {pair_addr}: {e}", RNS.LOG_ERROR)
+                RNS.trace_exception(e)
+                def job(dt): toast(f"Pairing error: {e}")
+                Clock.schedule_once(job, 0.1)
 
     def hardware_rnode_bt_scan_action(self, sender=None):
         self.app.discovered_bt_devices = {}
