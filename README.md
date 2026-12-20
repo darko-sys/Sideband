@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **This fork is archived and no longer maintained.** Please use the original: [markqvist/Sideband](https://github.com/markqvist/Sideband).
+>
+> It was an experiment to connect a Heltec MeshPocket (RNode firmware) over BLE. Stock Sideband 2.1.0 does this on a Pixel 8 (GrapheneOS) without these changes. Setup steps: [meshpocket-rnode/FLASH.md](https://github.com/darko-sys/meshpocket-rnode/blob/master/FLASH.md), section 5.
+>
+> The experimental code remains readable on branch `meshpocket-support`.
+
 Sideband <img align="right" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg"/>
 =========
 
